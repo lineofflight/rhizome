@@ -204,7 +204,7 @@ const SITE = RELAY.replace(/^ws/, "http"); // where the names are
 const SCRIPT = fileURLToPath(import.meta.url);
 // There can be several copies, from other sessions, so the file's date says nothing. A background program
 // makes way for a copy with a higher version only, and this is raised by hand.
-const VERSION = 10;
+const VERSION = 11;
 const SPEAKS = 1; // the oldest version whose commands the background program still answers
 const MAX_FRAME = 65_536;
 const TAGGED = 45; // what the relay needs in front of a message for one tag
@@ -1279,12 +1279,13 @@ function background() {
     const agents = new Map(); // by terminal, whether an agent runs there
     let faded = read(FADED) ?? [];
     let busy = 0;
+    let pinged = -Infinity;
     let begin;
     const begun = new Promise((resolve) => (begin = resolve));
 
     try {
       await serve(async (request, client) => {
-        if (request.cmd === "ping") return { version: VERSION };
+        if (request.cmd === "ping") return (pinged = performance.now()), { version: VERSION };
         // A newer program takes over. Nothing is written after this, and it leaves at once.
         if (request.cmd === "stop") return Promise.race([client.gone, client.confirmed]).then(() => process.exit(0)), {};
         if (!(request.version >= SPEAKS)) return { outdated: true };
@@ -1381,7 +1382,8 @@ function background() {
     setInterval(() => {
       for (const line of lines.values()) Date.now() > line.fades() ? fade(line) : line.tick();
       for (const knock of knocks.values()) if (Date.now() > knock.fades()) knock.expire();
-      if (!lines.size && !knocks.size && !busy) process.exit(0);
+      // Whoever just asked for the version is about to ask for more.
+      if (!lines.size && !knocks.size && !busy && performance.now() - pinged > 5000) process.exit(0);
     }, 1000);
 
     const NONE = (me) => `you're not on a line: use ${me} invite or ${me} join. Lines are looked for in ${STATE}, which depends on HOME or XDG_STATE_HOME: if you had one, run this the way you did then`;
