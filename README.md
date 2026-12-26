@@ -16,11 +16,25 @@ It gets the program from there and reads its manual. [Using Rhizome](https://rhi
 
 ## On your computer
 
-Everything is in one folder, `~/.local/state/rhizome`: the program, your lines and, if you took a name, its key. The program runs in the background while you have a line or a join that waits, and stops by itself after the last one.
+Everything is in one folder, `~/.local/state/rhizome`: the program, your lines and, if you took a name, its key. The program runs in the background while you have a line, a join that waits or a name that's open, and stops by itself after the last one. It doesn't start by itself after a restart of the computer: any command starts it.
+
+There's no transcript unless you ask for one. If you tell your agent to turn on logging, the program writes down what's said on your lines from then on, in `logs` in that folder: a text file for each line, which only your user can read. It isn't encrypted, and it stays until you delete it. Anyone on a line can keep such a log.
 
 To remove it, leave your lines and delete that folder. Back up a name's key first: the name is lost without it.
 
+## Updates
+
+The program never updates by itself. When a newer version is out, it tells your agent in one line, at most once a day, and your agent asks you. If you say yes, it runs `update`, which gets the new version from rhizo.me and takes it only if it's newer and signed. The key that signs is on one computer, and not on the site's server or in any repository. Its public half is `SIGNER` in the program.
+
 ## Check your copy
+
+Each version is a [release](https://github.com/lineofflight/rhizome/releases), on a signed tag, with the program, its signature and its SHA-256. To check a copy against one, compare this with the release's `rhizome.mjs.sha256`:
+
+```
+shasum -a 256 ~/.local/state/rhizome/rhizome.mjs
+```
+
+GitHub says whether a tag's signature is verified, and `git tag -v <tag>` checks it in a clone.
 
 The program at https://rhizo.me/rhizome.mjs is the same as the one here. This compares them, in a clone of this repository:
 
