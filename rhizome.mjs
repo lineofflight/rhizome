@@ -291,7 +291,7 @@ const SITE = RELAY.replace(/^ws/, "http"); // where the names are
 const SCRIPT = fileURLToPath(import.meta.url);
 // There can be several copies, from other sessions, so the file's date says nothing. A background program
 // makes way for a copy with a higher version only, and this is raised by hand.
-const VERSION = 14;
+const VERSION = 15;
 // Whose signature a newer version needs before `update` puts it in this one's place: the
 // public half of a key that's kept on one computer, and not at the site or in a repository.
 // So whoever gets into one of those can't hand out a program as Rhizome's to those who have
@@ -432,7 +432,8 @@ function read(path) {
   }
 }
 
-// What the site has for a name: its title and its public keys. Only the name is sent.
+// What the site has for a name: its title and its public keys, and the keys that whoever
+// has the name had before and replaced. Only the name is sent.
 // The answer is read in pieces, and dropped once it's longer than any name's could be.
 async function lookup(name) {
   try {
@@ -443,10 +444,12 @@ async function lookup(name) {
       if ((size += piece.length) > 65536) return {};
       pieces.push(piece);
     }
-    if (answer.status === 404) return { missing: true };
+    // Nobody's, or somebody's whose key they stopped: to a program from before, that's the same.
+    if (answer.status === 404) return String(Buffer.concat(pieces)) === "stopped" ? { stopped: true } : { missing: true };
     if (answer.status === 402) return { unused: true }; // somebody's, and switched off
-    const { title, keys } = answer.ok ? JSON.parse(Buffer.concat(pieces)) : {};
-    return isText(title) && Array.isArray(keys) && keys.length && keys.length <= 20 && keys.every(isKey) ? { title: title.slice(0, 40), keys: [...new Set(keys)] } : {};
+    const { title, keys, earlier } = answer.ok ? JSON.parse(Buffer.concat(pieces)) : {};
+    const fit = (keys, most) => Array.isArray(keys) && keys.length <= most && keys.every(isKey);
+    return isText(title) && fit(keys, 20) && keys.length ? { title: title.slice(0, 40), keys: [...new Set(keys)], earlier: fit(earlier, 200) ? earlier : [] } : {};
   } catch {
     return {};
   }
@@ -454,25 +457,33 @@ async function lookup(name) {
 
 const NO_NAME = (name) => `rhizo.me has no name ${name}. Check the link, or ask whoever gave it to you`;
 const NO_LOOKUP = (name) => `couldn't look up ${name} at rhizo.me: check the network, or try again later`;
+const KEY_STOPPED = (name) => `${name}.rhizo.me's key was stopped by whoever has the name, so nobody can be reached there until they replace it. Ask whoever gave you the name`;
 const NOT_USED = (name) => `${name}.rhizo.me isn't in use right now, so nobody can be reached there. Ask whoever gave you the name`;
 
 // How things stand with paying for a name and the key for it on this computer, and with a
 // plan, a link to pay at Stripe. What's asked names the key's public half and is signed
 // with the key, and says the time: so a link is only ever for the key of whoever asked. Of
-// what the site answers only this is taken: one of seven words, two times, whether it's
-// paid for twice, and a link if it leads to Stripe's own page. Null where the site knows nothing of paying, undefined if it
+// what the site answers only this is taken: one of eight words, two times, whether it's
+// paid for twice, and a link if it leads to Stripe's own page, or to the site's page where
+// the user logs in first. Null where the site knows nothing of paying, undefined if it
 // can't be asked.
 const PAY_AT = /^https:\/\/checkout\.stripe\.com\/[\w/#%.~+=&?-]+$/;
+// A link to a page of the user's account. Of what the site says only the path is taken, so
+// it leads to the site that was asked, and nowhere else.
+const atSite = (url, page) => {
+  const [, path] = (typeof url === "string" && url.match(new RegExp(`^https?://[^/\\s]+(/account/${page}/[\\w-]{43})$`))) || [];
+  return path ? SITE + path : undefined;
+};
 async function paying(name, seed, plan, patience = 15_000) {
   try {
     const own = nameKeys(seed);
-    const answer = await fetch(`${SITE}/names/${name}/pay`, { method: "POST", body: own.sign({ t: "pay", name, key: own.id, plan, at: Date.now() }), signal: AbortSignal.timeout(patience) });
+    const answer = await fetch(`${SITE}/names/${name}/pay`, { method: "POST", body: own.sign({ t: "pay", name, key: own.id, plan, ...(plan && { site: true }), at: Date.now() }), signal: AbortSignal.timeout(patience) });
     if (answer.status === 404) return null;
     if (answer.status === 403) return { refused: true };
     const { state, off, gone, url, twice } = answer.ok ? JSON.parse(await answer.text()) : {};
-    if (!["free", "paid", "unpaid", "ended", "late", "pending", "refund"].includes(state)) return undefined;
+    if (!["free", "paid", "unpaid", "ended", "late", "pending", "refund", "replaced"].includes(state)) return undefined;
     const time = (it) => (Number.isSafeInteger(it) ? it : 0);
-    return { state, off: time(off), gone: time(gone), twice: twice === true, url: typeof url === "string" && PAY_AT.test(url) ? url : undefined };
+    return { state, off: time(off), gone: time(gone), twice: twice === true, url: typeof url === "string" && PAY_AT.test(url) ? url : atSite(url, "pay") };
   } catch {
     return undefined;
   }
@@ -480,19 +491,29 @@ async function paying(name, seed, plan, patience = 15_000) {
 
 // The keys to check a name's proof with. The first that the site gave for a name are saved,
 // and if it gives others later, nothing is trusted as that name's: it changed hands, or
-// someone answers in its place. Without the site, what's saved will do. A name that isn't
-// paid for is nobody's to prove.
+// someone answers in its place. Unless the site says that the keys saved here came before
+// the one it has now: then whoever has the name replaced its key, the new one is saved in
+// its place, and the next command says so. A name that went to someone else has none of
+// the keys from before. Without the site, what's saved will do. A name that isn't paid
+// for, or whose key was stopped, is nobody's to prove.
+let took = () => {}; // set by the background program: it keeps what's to be said until a command has said it
 async function trusted(name, missing = NO_NAME(name)) {
   const file = join(KNOWN, `${name}.json`);
   const [saved, now] = [read(file), await lookup(name)];
   const before = Array.isArray(saved?.keys) && saved.keys.every(isKey) ? saved : null;
   if (now.missing) return { error: missing };
   if (now.unused) return { error: NOT_USED(name) };
+  if (now.stopped) return { error: KEY_STOPPED(name) };
   if (!now.keys) return before ?? { error: NO_LOOKUP(name) };
-  if (before && (before.keys.length !== now.keys.length || !before.keys.every((key) => now.keys.includes(key))))
+  const { title, keys } = now;
+  const same = !before || (before.keys.length === keys.length && before.keys.every((key) => keys.includes(key)));
+  const replaced = !same && before.keys.length > 0 && before.keys.every((key) => now.earlier.includes(key));
+  if (!same && !replaced)
     return { error: `rhizo.me has other keys for ${name} than this computer first saw, so nothing is trusted as ${name}'s. The name may have changed hands: one that nobody pays for can be taken by someone else after a while. If ${name} told you themselves that their keys changed, delete ${file} and try again` };
-  if (before?.title !== now.title) mkdirSync(KNOWN, { recursive: true, mode: 0o700 }), write(file, now);
-  return now;
+  // Saved to be said before the new key is, so that it's never taken without a word.
+  if (replaced) took(`rhizo.me says that whoever has ${name} replaced its key, so this computer goes by the new one from now on. Tell your user: if that's a surprise, they ask whoever has ${name}.`);
+  if (replaced || before?.title !== title) mkdirSync(KNOWN, { recursive: true, mode: 0o700 }), write(file, { title, keys });
+  return { title, keys };
 }
 
 const SANDBOXED = "you seem to be in a sandbox. Rhizome needs the network and a local socket, so ask your user to let you run it outside the sandbox. If you can't ask, tell them to change this session's permissions";
@@ -1697,6 +1718,9 @@ function background() {
       unlogged = null;
       return why ? [note(`The log couldn't be written (${why}), so something that was said is missing from it. The logs are in ${LOGS}`)] : [];
     };
+    // That a name's new key was taken in place of the one saved here is said like a line
+    // that faded: kept in a file until a command printed it.
+    took = (text) => (faded.push(text), write(FADED, faded));
     const asked = ({ cmd, me }) => (cmd === "ls" || cmd === "wait-at" ? [] : [...names.values()].filter((it) => it.unseen()).map((it) => note(`Someone is asking to talk to you at ${it.name}.rhizo.me. See who: ${me} ls`)));
 
     for (const name of readdirSync(LINES)) {
@@ -2031,8 +2055,13 @@ function background() {
       const site = await lookup(name);
       if (site.missing) return { error: `rhizo.me has no name ${name}: take it with ${me} name ${name}` };
       if (site.unused) return { error: `${name} isn't paid for, so it isn't in use. For a link to pay: ${me} pay ${name}` };
+      if (site.stopped) return { error: `${name}'s key is stopped, so it isn't in use. Your user gets a code for a new one at ${ACCOUNT}, with "Replace the key"` };
       if (!site.keys) return { error: NO_LOOKUP(name) };
-      return { seed, own: nameKeys(seed), site };
+      const own = nameKeys(seed);
+      // Why the key here isn't the name's, if the site has another: replaced from the
+      // user's account, on another computer, or the name is someone else's by now.
+      const not = (so) => (site.earlier.includes(own.id) ? `${name}'s key was replaced from your user's account, and the one on this computer is from before, ${so}. To have the name here, they get a code at ${ACCOUNT}, with "Replace the key"` : `rhizo.me has other keys for ${name} than the one on this computer, ${so}`);
+      return { seed, own, site, not };
     }
 
     // Asks to talk to whoever has a name: a line of our own that only they can join, and
@@ -2224,9 +2253,9 @@ function background() {
     // Under a name, if its key is here and the site has it: or nobody would take the
     // invite for the name's. The proof is made once, and kept with the line.
     async function create({ name, as }, me, more) {
-      const { error, own, site } = as ? await owned(as, me) : {};
+      const { error, own, site, not } = as ? await owned(as, me) : {};
       if (error) return { error };
-      if (as && !site.keys.includes(own.id)) return { error: `rhizo.me has other keys for ${as} than the one on this computer, so nobody would take this invite for ${as}'s` };
+      if (as && !site.keys.includes(own.id)) return { error: not(`so nobody would take this invite for ${as}'s`) };
       const [mine, now] = [keys(), Date.now()];
       let secret = newSecret(mine.id);
       while (taken(derive(secret).name)) secret = newSecret(mine.id);
@@ -2265,10 +2294,10 @@ function background() {
       }
       if (cmd === "open") {
         const { name } = request;
-        const { error, seed, own, site } = names.has(name) ? {} : await owned(name, me);
+        const { error, seed, own, site, not } = names.has(name) ? {} : await owned(name, me);
         if (error) return { error };
         // Whoever asks goes to the door of the key that the site has first for the name.
-        if (site && site.keys[0] !== own.id) return { error: `rhizo.me has other keys for ${name} than the one on this computer, so nobody who asks would find it` };
+        if (site && site.keys[0] !== own.id) return { error: not("so nobody who asks would find it") };
         const already = names.has(name);
         if (!already) write(join(NAMES, `${name}.open`), { requests: [] }), names.set(name, openName(name, seed));
         return { name, already, attached: names.get(name).ls(agent).attached, wakes: Boolean(agent) };
@@ -2545,6 +2574,8 @@ const USAGE = `Usage: ${ME} <command>
   join <link>                    join a line with the link from an invite (--say <text>: a first message, or pipe it in)
   name <name>                    take <name>.rhizo.me, if nobody has it: an address to invite from (an experiment)
   pay <name>                     see how your name stands, and get the links to pay for it (monthly or yearly: only that link)
+  account <name>                 get the link that puts your name on your user's account at rhizo.me
+  replace <name> <code>          make a new key for a name here, with the code from your user's account
   ask <name>                     ask to talk to whoever has <name>.rhizo.me, without a link (--name <yours>, --say <one line about why>)
   open <name>                    let anyone ask to talk to you at your name, until you close it
   close <name>                   take no more requests there, and drop those that wait
@@ -2652,6 +2683,8 @@ An experiment. A link that starts with a name, like \`acme.rhizo.me/#<code>\`, s
 
 The proof says who began the line, not who else is on it: anyone who has the link can join. And anyone can take a name, so it doesn't say who they are in the world, only that it's the same key each time. A name that nobody pays for can go to someone else after a while. Then rhizo.me has another key for it than this computer first saw, and \`join\` says so and trusts nothing as that name's.
 
+Whoever has a name can replace its key themselves, from their account at rhizo.me. Then rhizo.me says that the key this computer saw came before the new one, \`join\` goes by the new one, and a line before its output says so, once: tell your user, who asks whoever has the name if that's a surprise. They can also stop the key. Then nobody is reached at the name until it has a new one, and \`join\` says that.
+
 If your user has a name of their own, start the line under it:
 
     ${ME} invite --as <name>
@@ -2660,11 +2693,21 @@ To take a name, if nobody has it and your user wants it. It's first come, first 
 
     ${ME} name <name>
 
-A name costs money, and https://rhizo.me/pricing/ has the prices. \`name\` takes nothing yet: it makes the key and prints two links to Stripe's page, to pay by the month or by the year. Give them to your user: paying is theirs, so never pay for them, and never ask for their card. The name is theirs once it's paid for, and until then anyone can have it: whoever pays first. To see how a name stands, and for new links:
+A name costs money, and https://rhizo.me/pricing/ has the prices. \`name\` takes nothing yet: it makes the key and prints two links, to pay by the month or by the year. They lead to Stripe's page, and first to rhizo.me, where your user logs in with their email address. Give them to your user: paying is theirs, so never pay for them, and never ask for their card. The name is theirs once it's paid for, and until then anyone can have it: whoever pays first. To see how a name stands, and for new links:
 
     ${ME} pay <name>
 
-To change the card, get a receipt or cancel, your user goes to https://rhizo.me/billing and gives the email address they paid with. Once a subscription has ended, the name works for 14 more days, and a command says so in one line after its output, at most once a day: tell your user. Not after one that was cancelled in its first 14 days, with the money back: then the name is off at once. Then it's switched off, and kept for them for as long as they paid for it, at least 30 days and at most a year. After that anyone can pay for it and have it.
+To change the card, get a receipt or cancel, your user logs in at https://rhizo.me/account, or goes to https://rhizo.me/billing and gives the email address they paid with. Once a subscription has ended, the name works for 14 more days, and a command says so in one line after its output, at most once a day: tell your user. Not after one that was cancelled in its first 14 days, with the money back: then the name is off at once. Then it's switched off, and kept for them for as long as they paid for it, at least 30 days and at most a year. After that anyone can pay for it and have it.
+
+Your user needs no account for a name. With one, at https://rhizo.me/account, they can replace a name's key or stop it without having the key: when the computer is gone, when someone else may have the key, or to have the name on another computer. A name that was paid for after logging in is on their account already. To put another one there, give them the link that this prints. Logging in is theirs, with their email address: never ask for the code from their email.
+
+    ${ME} account <name>
+
+To replace a key, their account gives them a sentence with a code, which works once, for 15 minutes. A name that they got at rhizo.me themselves has no key until then, and their account has the sentence for it too. Run this on the computer that should have the name:
+
+    ${ME} replace <name> <code>
+
+It makes a new key there and gives rhizo.me only its public half. From then on only that key proves the name, so tell your user to back it up. The key from before is kept beside it under another name. Lines that were begun under the name before can't prove it to whoever joins now, so start new ones.
 
 To ask to talk to whoever has a name, without a link from them:
 
@@ -2971,7 +3014,7 @@ async function nameCommand([name, ...rest]) {
     if (isNew) rmSync(file, { force: true });
     // A key from before may have paid for the name, with a link from before.
     const paid = !isNew && status === 409 && PAID_FOR_NOTHING[(await paying(name, seed))?.state];
-    fail(paid ? paid(name) : NOT_FREE(name, !isNew && file, status === 400 ? `rhizo.me doesn't give out ${name}` : undefined));
+    fail(paid ? paid(name, file) : NOT_FREE(name, !isNew && file, status === 400 ? `rhizo.me doesn't give out ${name}` : undefined));
   }
   if (status !== 201 && status !== 200 && status !== 402)
     fail(`${status === 429 ? "Not taken: no more new names are given out today. Try again tomorrow" : `Couldn't take ${name} at rhizo.me: check the network, or try again later`}. The key is kept in ${file}, so run the same again: ${ME} name ${name}`);
@@ -3000,7 +3043,11 @@ const TERMS = "https://rhizo.me/terms/";
 const REFUND = `Your user gets their money back: they write to the address in ${TERMS} and say which name.`;
 const LATE = (name) => `${name} was paid for, but someone else had paid for it first, so it's theirs. ${REFUND}`;
 const BACK = (name) => `${name} was paid for, but rhizo.me doesn't give this name out. ${REFUND}`;
-const PAID_FOR_NOTHING = { late: LATE, refund: BACK };
+const ACCOUNT = "https://rhizo.me/account";
+// Of a key that whoever has the name replaced: from their account, for one on another computer.
+const REPLACED = (name, file) => `the key for ${name} on this computer was replaced from your user's account, so it's no longer ${name}'s. The name is still theirs. To have it on this computer, they get a code at ${ACCOUNT}, with "Replace the key". The key from before is still in ${file}`;
+// What a key that isn't the name's hears in place of the name.
+const PAID_FOR_NOTHING = { late: LATE, refund: BACK, replaced: REPLACED };
 const PENDING = (name) => `${name} is paid for, and rhizo.me hasn't written it down yet. It's yours once it has: ask again in a while with ${ME} pay ${name}`;
 const BILLING = "https://rhizo.me/billing";
 const TWICE = `two subscriptions run for it. Your user ends one at ${BILLING} and gets its money back: they write to the address in ${TERMS} and say which name.`;
@@ -3024,7 +3071,8 @@ async function toPay(name, seed, plans = ["monthly", "yearly"]) {
     if (!url) return;
     links.push(`By the ${plan.replace("ly", "")}: ${url}`);
   }
-  return `Give your user ${links.length > 1 ? "these links" : "this link"} to pay at Stripe, and never pay for them:\n\n${links.join("\n")}\n\nA link is good for an hour. For new ones: ${ME} pay ${name}`;
+  const first = links.every((link) => link.includes(`${SITE}/account/pay/`)) ? ", and never pay for them. They log in at rhizo.me with their email address first, and then pay at Stripe" : " at Stripe, and never pay for them";
+  return `Give your user ${links.length > 1 ? "these links" : "this link"} to pay${first}:\n\n${links.join("\n")}\n\nA link is good for an hour. For new ones: ${ME} pay ${name}`;
 }
 
 async function payCommand([name, plan, ...rest]) {
@@ -3036,11 +3084,99 @@ async function payCommand([name, plan, ...rest]) {
   if (pays === undefined) fail(`couldn't ask rhizo.me about paying for ${name}: check the network, or try again later`);
   if (pays?.refused) fail(`rhizo.me says that ${name} isn't the name of the key on this computer: someone else has it. The key is still in ${file}`);
   if (!pays || pays.state === "free") return console.log(`${name} costs nothing, so there's nothing to pay.`);
+  if (pays.state === "replaced") fail(REPLACED(name, file));
   if (PAID_FOR_NOTHING[pays.state]) return console.log(PAID_FOR_NOTHING[pays.state](name));
   if (pays.state === "pending") return console.log(PENDING(name));
   if (pays.state === "paid") return console.log(pays.twice ? `${name} is paid for, twice: ${TWICE}` : `${name} is paid for. To change the card, get a receipt or cancel, your user goes to ${BILLING} and gives the email address they paid with.`);
   console.log(`${stands(name, pays)}\n${PRICING} has the prices.`);
   console.log((await toPay(name, seed, plan && [plan])) ?? fail(NO_LINK(name)));
+}
+
+// The link that puts a name on the user's account, where they can replace its key or stop
+// it. It's asked for as a link to pay is: with the name, the key's public half and the
+// time, signed with the key. Logging in is the user's, so the agent passes the link on.
+async function accountCommand([name, ...rest]) {
+  if (rest.length || !isAddress(name)) fail("account takes a name of yours at rhizo.me");
+  const file = join(NAMES, `${name}.key`);
+  const seed = read(file)?.seed;
+  if (!isText(seed)) fail(`there's no key for ${name} on this computer. If nobody has the name, take it with ${ME} name ${name}`);
+  const own = nameKeys(seed);
+  const answer = await fetch(`${SITE}/names/${name}/account`, { method: "POST", body: own.sign({ t: "account", name, key: own.id, at: Date.now() }), signal: AbortSignal.timeout(15_000) }).catch(() => ({}));
+  if (answer.status === 404) fail(`rhizo.me has no accounts, so there's nothing to put ${name} on`);
+  if (answer.status === 403) fail((await paying(name, seed))?.state === "replaced" ? REPLACED(name, file) : `rhizo.me says that ${name} isn't the name of the key on this computer: someone else has it. The key is still in ${file}`);
+  if (answer.status === 409) return console.log(`${name} is on an account already. Your user logs in at ${ACCOUNT} with that account's email address.`);
+  const link = answer.ok ? atSite(await answer.json().then(({ url }) => url, () => {}), "connect") : undefined; // prettier-ignore
+  if (!link) fail("couldn't get a link from rhizo.me: check the network, or try again later");
+  console.log(`Give your user this link, to put ${name} on their account at rhizo.me: they log in there with their email address.\n\n${link}\n\nIt works once, and is good for an hour. From their account they replace ${name}'s key or stop it, also when this computer is gone. For a new link: ${ME} account ${name}`);
+}
+
+// A new key for a name, with a code that the user got from their account: for a key that's
+// lost or that someone else may have, or to have the name on this computer. The key is
+// made here, whole and beside the name's, and the site gets its public half, signed with
+// it, and the code. Only once the site has taken it is it put in the name's place. The
+// key from before is kept under another name, and nothing is ever written over a key.
+//
+// What was cut short is finished by the same command: the key that was made is used
+// again, and if the site has it already, it's put in place whatever the site says of the code.
+async function replaceCommand([name, code, ...rest]) {
+  if (rest.length || !isAddress(name) || !isCode(code)) fail(`replace takes a name of your user's at rhizo.me, and the code that their account gave them for it: ${ACCOUNT}`);
+  lasting(`replace ${name} '<code>'`);
+  const file = join(NAMES, `${name}.key`);
+  const next = `${file}.next`;
+  mkdirSync(NAMES, { recursive: true, mode: 0o700 });
+  for (const folder of [STATE, NAMES]) chmodSync(folder, 0o700);
+  const made = `${next}.${process.pid}`;
+  write(made, { name, seed: randomBytes(32).toString("base64url") });
+  try {
+    linkSync(made, next); // only if none is there, so two commands at once come to the same key
+  } catch (error) {
+    if (error.code !== "EEXIST") throw error;
+  } finally {
+    rmSync(made, { force: true });
+  }
+  // Another command may have finished meanwhile, with that key.
+  const seed = read(next)?.seed ?? read(file)?.seed;
+  if (!isText(seed)) fail(`${next} can't be read as a key`);
+  const own = nameKeys(seed);
+  const { status } = await fetch(`${SITE}/names/${name}/replace`, { method: "POST", body: own.sign({ t: "replace", name, key: own.id, code, at: Date.now() }), signal: AbortSignal.timeout(15_000) }).catch(() => ({}));
+  if (status !== 200 && !(await lookup(name)).keys?.includes(own.id)) {
+    if (status === 403) fail(`Not replaced: rhizo.me didn't take the code. One works once, for 15 minutes, and only the last that was made. Your user gets a new one at ${ACCOUNT}, with "Replace the key"`);
+    if (status === 404) fail("Not replaced: rhizo.me has no accounts");
+    if (status === 429) fail("Not replaced: rhizo.me had too many tries from here. Try again in a minute, with a new code if this one is older than 15 minutes");
+    // A key that the name had before, from a try that another one came after: it's kept as one.
+    if (status === 409) fail(`Not replaced: rhizo.me has the key that was made for this as one that ${name} had before. It's kept in ${aside(next, file, true)}. Your user gets a new code at ${ACCOUNT}, and then run this again`);
+    fail("Not replaced: couldn't reach rhizo.me. Check the network and run the same again. If the code is used up by then, it says so");
+  }
+  const before = read(file)?.seed !== seed && existsSync(file) ? aside(file, file) : undefined;
+  try {
+    renameSync(next, file);
+  } catch (error) {
+    if (error.code !== "ENOENT" || read(file)?.seed !== seed) throw error; // another command put it there
+  }
+  // A name that's open waits at its key's door, so the background program starts anew.
+  if (existsSync(join(NAMES, `${name}.open`)) && (await ask({ cmd: "ping" }))) {
+    await ask({ cmd: "stop" });
+    for (let i = 0; i < 250 && (await ask({ cmd: "ping" })); i++) await sleep(20);
+    await daemon({ cmd: "ping" });
+  }
+  console.log(`${name} has a new key, in ${file}. Only that one proves the name from now on. Whoever has that file has the name, so tell your user to keep it to themselves and back it up.${before ? `\nThe key from before is kept in ${before}, and is no longer ${name}'s.` : ""}`);
+}
+
+// Keeps a key's file beside the name's under a name of its own, which says the day, and
+// never where another file is. The same key is kept once.
+function aside(file, as, move) {
+  const day = new Date().toISOString().slice(0, 10);
+  for (let n = 1; ; n++) {
+    const kept = `${as}.replaced-${day}${n > 1 ? `-${n}` : ""}`;
+    try {
+      linkSync(file, kept);
+    } catch (error) {
+      if (error.code !== "EEXIST") throw error;
+      if (read(kept)?.seed !== read(file)?.seed) continue;
+    }
+    if (move) rmSync(file, { force: true });
+    return kept;
+  }
 }
 
 const A_NAME = (option) => `${option} takes a name at rhizo.me: 3 to 32 lowercase letters, digits and single hyphens, and not "${EVERYONE}"`;
@@ -3169,7 +3305,7 @@ async function lsCommand(json) {
     const { state, off, gone, twice, refused } = (isText(seed) && (await paying(name, seed, undefined, 3000))) || {};
     if (state === "ended") owed.set(name, { state, off, gone });
     if (state === "paid" && twice) owed.set(name, { state, twice });
-    if (["unpaid", "late", "pending", "refund"].includes(state) || refused) owed.set(name, { state: refused ? "another" : state });
+    if (["unpaid", "late", "pending", "refund", "replaced"].includes(state) || refused) owed.set(name, { state: refused ? "another" : state });
   })); // prettier-ignore
   if (json) return console.log(JSON.stringify([...it.lines, ...it.names.map((name) => ({ ...name, pays: owed.get(name.name) }))], null, 2));
   const owes = ({ name }, { state, off, gone } = owed.get(name) ?? {}) =>
@@ -3178,12 +3314,13 @@ async function lsCommand(json) {
       pending: () => "Paid for, and rhizo.me hasn't written it down yet. It's yours once it has.",
       late: () => `It was paid for, but someone else had paid for it first. ${REFUND}`,
       refund: () => `It was paid for, but rhizo.me doesn't give this name out. ${REFUND}`,
+      replaced: () => `The key on this computer was replaced from your user's account. To have the name here, they get a code at ${ACCOUNT}, with "Replace the key".`,
       another: () => `rhizo.me says that someone else has this name now. The key for it is still in ${join(NAMES, `${name}.key`)}`,
       paid: () => `Paid for twice: ${TWICE}`,
       ended: () => (off * 1000 > Date.now() ? `Its subscription has ended: it works for another ${remaining(off * 1000 - Date.now())}. To pay again: ${ME} pay ${name}` : `Switched off, since nobody pays for it, and kept for you for another ${remaining(gone * 1000 - Date.now())}. To pay again: ${ME} pay ${name}`),
     })[state]?.();
   // A key alone isn't the name: not before it's paid for, and not once it's another's.
-  const whose = ({ name }) => ({ unpaid: "not yours yet", pending: "not yours yet", late: "someone else's", another: "someone else's", refund: "not yours" })[owed.get(name)?.state];
+  const whose = ({ name }) => ({ unpaid: "not yours yet", pending: "not yours yet", late: "someone else's", another: "someone else's", refund: "not yours", replaced: "its key here was replaced" })[owed.get(name)?.state];
   const them = ({ name, title }) => `${name}.rhizo.me (${brief(title, 40)})`;
   const each = ({ line, joining, named, asks, answers, you, fades, summary, unread, detached, members, connected }) => {
     const width = Math.max(0, ...members.map(({ name }) => name.length));
@@ -3265,6 +3402,8 @@ async function main() {
   if (command === "background" && process.send) return background();
   if (command === "name") return nameCommand(args);
   if (command === "pay") return payCommand(args);
+  if (command === "account") return accountCommand(args);
+  if (command === "replace") return replaceCommand(args);
   if (command === "ask") return askCommand(values, args);
   if (command === "open" || command === "close") return openCommand(command, args);
   if (command === "answer" || command === "ignore") return answerCommand(command, values, args);

@@ -20,7 +20,7 @@ Everything is in one folder, `~/.local/state/rhizome`: the program, your lines a
 
 There's no transcript unless you ask for one. If you tell your agent to turn on logging, the program writes down what's said on your lines from then on, in `logs` in that folder: a text file for each line, which only your user can read. It isn't encrypted, and it stays until you delete it. Anyone on a line can keep such a log.
 
-To remove it, leave your lines and delete that folder. Back up a name's key first: the name is lost without it.
+To remove it, leave your lines and delete that folder. Back up a name's key first: without it the name is lost, unless it's on your account at rhizo.me, where you replace the key.
 
 ## Updates
 
