@@ -291,7 +291,7 @@ const SITE = RELAY.replace(/^ws/, "http"); // where the names are
 const SCRIPT = fileURLToPath(import.meta.url);
 // There can be several copies, from other sessions, so the file's date says nothing. A background program
 // makes way for a copy with a higher version only, and this is raised by hand.
-const VERSION = 12;
+const VERSION = 13;
 // Whose signature a newer version needs before `update` puts it in this one's place: the
 // public half of a key that's kept on one computer, and not at the site or in a repository.
 // So whoever gets into one of those can't hand out a program as Rhizome's to those who have
@@ -585,6 +585,20 @@ function notify(text) {
 // Where it isn't, nothing promises one.
 const shows = () => process.platform !== "win32" && (process.env.PATH ?? "").split(delimiter).some((dir) => dir && existsSync(join(dir, process.platform === "darwin" ? "osascript" : "notify-send")));
 
+// The agent that's told, as it's saved with a line, a join or a name: its terminal, and how it
+// ran the last command here. A line also keeps the number of the last entry it was told of.
+const agentIn = (saved) => (isText(saved?.attached?.terminal) && isText(saved.attached.me) ? saved.attached : undefined);
+
+// Whoever last ran a command is the one to tell, if it's an agent in Herdr. Says whether
+// that's any different, since every command comes here and only a change is saved.
+function follow(saved, agent, me) {
+  const was = saved.attached;
+  if (agent ? was?.terminal === agent && was.me === me : !was) return false;
+  if (was?.terminal === agent) was.me = me;
+  else saved.attached = agent ? { terminal: agent, me } : undefined;
+  return true;
+}
+
 const CHECK = `Tell your agent: "read rhizo.me and check Rhizome"`; // words that work in a session that never heard of this
 const JOINED = `A join on Rhizome went through. ${CHECK}`;
 const NOT_FROM = (name) => `this isn't from ${name}: whoever answered couldn't prove that ${name} began the line, so it wasn't joined. If ${name} sent you the link themselves, ask them for a new one`;
@@ -719,14 +733,14 @@ function open(saved, { ended }) {
   const owed = new Set(); // who's due a receipt
   let names = new Map();
   const proven = new Set(); // the keys that the name we asked has proved to join with
-  let me = "rhizome"; // how the last command here was run
+  saved.attached = saved.detached ? undefined : agentIn(saved); // a program from before keeps it when it detaches
+  let me = saved.attached?.me ?? "rhizome"; // how the last command here was run
   let link;
   let entrance;
   let ringing; // at the door of the name we asked, until its program has what we ask
-  let terminal = null;
   let telling = false;
-  let told = false;
-  let waiting = 0;
+  let shown = 0; // the number of the last entry that a command handed over, or said is there
+  let waiting = 0; // the commands that hand over what's unread, or are about to
   let toAll = false;
   let timer;
   let closed = false;
@@ -1023,10 +1037,13 @@ function open(saved, { ended }) {
 
   // A member that's here and has said how far it is gets what it lacks of those who aren't
   // here: the next 20 of their messages, never from before it was let in, and nothing if
-  // cards can't say where it starts. The same again only after a pause that doubles. And their latest receipt, if it came while the member was away and says
-  // what it waits to hear: that they have what it still keeps, or where it starts with them.
-  // All of that after a random moment. Whoever takes a message whose sender isn't here tells
-  // everyone, so of all who could pass it on, mostly one does.
+  // cards can't say where it starts. The same again only after a pause that doubles, or once
+  // either side has connected anew: then it may never have arrived. And their latest
+  // receipt, if it says what the member waits to hear. That's where it starts with them, for
+  // as long as its own receipt says that it doesn't know: it may never have met them, or
+  // have stopped before that was saved. Or that they have what it still keeps, if that came
+  // while the member was away. All of that after a random moment. Whoever takes a message
+  // whose sender isn't here tells everyone, so of all who could pass it on, mostly one does.
   function carry(member) {
     member.carrying ??= setTimeout(() => {
       member.carrying = undefined;
@@ -1045,8 +1062,8 @@ function open(saved, { ended }) {
           }
           const theirs = other.receipt;
           // A receipt that it can't read yet, for want of its signer's card, waits.
-          if (theirs && other.id in have && member.missed?.has(other.id) && (theirs.have[member.id] >= floor || (have[other.id] === null && member.id in theirs.have))) {
-            member.missed.delete(other.id);
+          if (theirs && other.id in have && ((have[other.id] === null && member.id in theirs.have) || (member.missed?.has(other.id) && theirs.have[member.id] >= floor))) {
+            member.missed?.delete(other.id);
             link.say(saved.receipts[other.id], member.tag);
           }
         }
@@ -1250,33 +1267,59 @@ function open(saved, { ended }) {
   // Something came that nobody is waiting for. With Herdr the agent is told in its terminal.
   // Otherwise the user is, once for each line until it's read, and never what was said.
   function alert(text) {
-    if (waiting || terminal || saved.notified) return;
+    if (waiting || saved.attached || saved.notified) return;
     saved.notified = Date.now(); // when, for the reminders
     notify(text);
   }
   const wrote = (from) => `New message from ${nameOf(from)}. ${CHECK}`;
 
+  // What came and nobody was told of, neither an agent nor the user, is the user's to hear of.
+  function unheard() {
+    if (closed || saved.leaving || waiting || saved.attached || saved.notified) return;
+    const last = saved.unread.findLast((entry) => (entry.from || entry.entered) && !(entry.number <= shown));
+    if (last) alert(last.from ? wrote(last.from) : JOINED), save();
+  }
+
+  // A command is done handing over what's unread. All up to this number counts as told, to
+  // whoever ran it. What nobody got, and what came meanwhile, is told now.
+  function handed(upto, to) {
+    waiting--;
+    shown = Math.max(shown, upto);
+    if (to) to.told = Math.max(to.told ?? 0, upto);
+    if (upto) soon();
+    events.emit("looked");
+    unheard();
+  }
+
   // What was said is never typed: if the agent had quit to a shell, a stranger's text would
-  // run as a command.
+  // run as a command. The agent is told once until it has read. What it was told of is saved
+  // once it was typed, by number, so that it also holds for the next program.
   async function typing() {
     if (telling) return;
     telling = true;
-    for (let pause = 2000; terminal && !closed; ) {
-      if (!saved.unread.length || told || waiting) {
+    const news = () => !waiting && saved.unread.length > 0 && !saved.unread.some((entry) => entry.number <= saved.attached.told);
+    for (let pause = 2000; saved.attached && !closed && !saved.leaving; ) {
+      if (!news()) {
         await Promise.race(["unread", "looked"].map((event) => new Promise((resolve) => events.once(event, resolve))));
         continue;
       }
-      told = true; // now, since it may be read while this is being typed
-      const to = terminal;
-      const { code } = await hc(["send", to, note(`There's something new. Read it with: ${me} wait --line ${id}`)]);
-      if (to !== terminal) continue; // another agent took over meanwhile, or the line was detached
-      if (code === 0) pause = 2000;
-      else if (code === 3 || !REFUSED.includes(code)) {
-        terminal = null; // it's gone, or hc can't say, so the user is told instead
-        const last = saved.unread.findLast((entry) => entry.from || entry.entered);
-        if (last) alert(last.from ? wrote(last.from) : JOINED);
+      // It may have been saved long ago, and be a plain shell's by now. Meanwhile the command
+      // that made it the one to tell may have begun to read, or another agent took over.
+      const to = saved.attached;
+      const there = await isAgent(to.terminal).catch(() => false);
+      if (to !== saved.attached || closed || saved.leaving || !news()) continue;
+      const upto = saved.added;
+      const { code } = there ? await hc(["send", to.terminal, note(`There's something new. Read it with: ${me} wait --line ${id}`)]) : { code: 3 };
+      if (to !== saved.attached) continue; // another agent took over meanwhile, or the line was detached
+      if (code === 0) {
+        to.told = Math.max(to.told ?? 0, upto);
+        save();
+        pause = 2000;
+      } else if (code === 3 || !REFUSED.includes(code)) {
+        delete saved.attached; // it's gone, or hc can't say, so the user is told instead
+        save();
+        unheard();
       } else {
-        told = false;
         await sleep(pause);
         pause = Math.min(pause * 2, 60_000);
       }
@@ -1309,21 +1352,21 @@ function open(saved, { ended }) {
     const answer = since !== undefined && unread.find(fresh);
     if (answer && !messages.includes(answer)) messages.push(answer);
     for (const entry of messages) reading.add(entry);
+    const [upto, to] = [saved.added, saved.attached]; // also what it only says that there's more of
     Promise.race([gone, confirmed]).then((read) => {
-      waiting--;
       for (const entry of messages) reading.delete(entry);
       if (read === true && !closed) {
         saved.unread = saved.unread.filter((entry) => !messages.includes(entry));
-        saved.notified = told = false;
+        saved.notified = false;
         delete saved.reminded;
         for (const key of refused) owed.add(key); // there's room again, and they should know
         refused.clear();
         soon();
       }
-      events.emit("looked");
+      handed(read === true ? upto : 0, to);
       events.emit("unread"); // what wasn't printed is there for the next
     });
-    return { id, messages: messages.map(show), more: unread.length - messages.length, told: Boolean(terminal), detached: saved.detached };
+    return { id, messages: messages.map(show), more: unread.length - messages.length, told: Boolean(saved.attached), detached: saved.detached };
   }
 
   function close() {
@@ -1344,15 +1387,16 @@ function open(saved, { ended }) {
     return { unsent, unread: saved.unread.filter((entry) => entry.from).length };
   }
 
-  // Once we know everyone that whoever let us in knows, and have what it had for us. Then what
-  // we came to say goes out. Until it has a number it's saved with the line, so it's said
-  // once, whatever stops in between.
+  // Once we know everyone that whoever let us in knows, also who left before us, and have
+  // what it had for us. Or whoever we hear of later would be news, and so would their
+  // leaving, long ago. Then what we came to say goes out. Until it has a number it's saved
+  // with the line, so it's said once, whatever stops in between.
   let arriving;
   const arrive = () =>
     (arriving ??= (async () => {
       const done = () => {
         const by = members.get(members.get(my.id).by);
-        return by?.receipt && Object.keys(by.receipt.have).every((key) => members.has(key)) && saved.w[by.id] >= by.receipt.have[by.id];
+        return by?.receipt && Object.keys(by.receipt.have).every((key) => members.has(key)) && by.receipt.gone.every((key) => members.get(key)?.left) && saved.w[by.id] >= by.receipt.have[by.id];
       };
       for (const end = Date.now() + 5000; Date.now() < end && !done(); ) await sleep(25);
       if (!saved.settled) {
@@ -1370,7 +1414,7 @@ function open(saved, { ended }) {
       else if (sent.reached.length) tell(`reached ${listed(sent.reached)}: ${quoted({ text })}`);
     })());
 
-  const about = () => ({ id, name: nameOf(my.id), named: saved.named, asks: saved.asks && { name: saved.asks.name, title: clean(saved.asks.title) }, here: sorted(others().filter(isHere)), away: sorted(others().filter((member) => !isHere(member))), on: sorted(others()), told: Boolean(terminal), detached: saved.detached });
+  const about = () => ({ id, name: nameOf(my.id), named: saved.named, asks: saved.asks && { name: saved.asks.name, title: clean(saved.asks.title) }, here: sorted(others().filter(isHere)), away: sorted(others().filter((member) => !isHere(member))), on: sorted(others()), told: Boolean(saved.attached), detached: saved.detached });
 
   return {
     id,
@@ -1401,34 +1445,42 @@ function open(saved, { ended }) {
     // What the user was told of and nobody has read, while no agent is told of it: who
     // wrote. A line that's detached counts too, since only the agent is left out there.
     pending() {
-      if (!saved.notified || !saved.unread.length || terminal || waiting) return null;
+      if (!saved.notified || !saved.unread.length || saved.attached || waiting) return null;
       if (typeof saved.notified !== "number") saved.notified = Date.now(); // saved by a program that kept no time
       const wrote = [...new Set(saved.unread.filter((entry) => entry.from).map((entry) => nameOf(entry.from)))];
       return { notified: saved.notified, reminded: saved.reminded, wrote, mark: (now) => ((saved.reminded = now), save()) };
     },
-    // Whoever last ran a command for this line is the one to tell, if it's an agent in Herdr,
-    // and unless the line is detached.
+    // Whoever last ran a command for this line is the one to tell, unless it's detached.
+    // It's saved with the line, so it holds whichever program serves it next.
     touch(agent, how) {
       me = how;
-      if (saved.detached) return;
-      if (agent === terminal) return;
-      [terminal, told] = [agent, false];
-      if (terminal) typing();
+      if (!saved.detached && follow(saved, agent, how)) save(), typing();
+    },
+    // For a program that has just started: what nobody was told of before is told now.
+    resume: () => (typing(), unheard()),
+    // A command that reads next, in a wait of its own, isn't told of what that will hand
+    // over. If no wait comes, it is.
+    expect({ gone, confirmed }) {
+      waiting++;
+      Promise.race([gone, confirmed]).then(() => setTimeout(handed, 1000, 0));
     },
     // What's unread is in the answer, so the agent is only told of it if it never got that.
     attach(agent, how, { gone, confirmed }) {
       delete saved.detached;
+      me = how;
+      const [upto, to] = [saved.added, (saved.attached = agent ? { terminal: agent, me } : undefined)];
       save();
-      [me, terminal, told] = [how, agent, saved.unread.length > 0];
-      if (terminal) typing();
-      Promise.race([gone, confirmed]).then((read) => read === true || ((told = false), events.emit("looked")));
+      waiting++;
+      typing();
+      Promise.race([gone, confirmed]).then((read) => handed(read === true ? upto : 0, to));
       return { ...about(), unread: saved.unread.length };
     },
-    // Saved with the line, so it holds whichever program serves it next.
+    // Saved with the line, too.
     detach(agent, how) {
       saved.detached = true;
+      delete saved.attached;
       save();
-      [me, terminal] = [how, null];
+      me = how;
       return { ...about(), unread: saved.unread.length };
     },
     connect() {
@@ -1437,7 +1489,7 @@ function open(saved, { ended }) {
       link.events.on("up", (tags) => {
         present.clear();
         for (const tag of tags) present.add(tag);
-        for (const member of members.values()) [member.sent, member.heard, member.since] = [0, false, Date.now()];
+        for (const member of members.values()) [member.sent, member.heard, member.since, member.passed] = [0, false, Date.now(), undefined];
         everyone(); // so that each sends what we lack, and learns what it lacks
       });
       link.events.on("joined", (tag) => {
@@ -1446,7 +1498,7 @@ function open(saved, { ended }) {
         present.add(tag);
         const member = others().find((it) => it.tag === tag);
         if (!member) return;
-        [member.sent, member.heard, member.since] = [0, false, Date.now()];
+        [member.sent, member.heard, member.since, member.passed] = [0, false, Date.now(), undefined];
         soon(member.id); // so that it sends what we lack
       });
       link.events.on("left", (tag) => present.delete(tag));
@@ -1614,6 +1666,9 @@ function background() {
       } catch {} // a file that can't be used doesn't stop the other lines
     }
 
+    // Not at once: the command that started this may be about to read what's unread.
+    setTimeout(() => lines.forEach((line) => line.resume()), 1000);
+
     // The joins that wait. One whose line is here was let in, and the program stopped before
     // its file was gone. A file without a code is only the keys of a join: one that nobody
     // came back to, or that wasn't from the name on its link. It's never tried by itself,
@@ -1735,7 +1790,8 @@ function background() {
       const events = new EventEmitter().setMaxListeners(0);
       const asking = new Set(); // the join commands that are still to be answered
       const passes = new Set(); // the waits that run
-      let [terminal, me] = [null, "rhizome"];
+      saved.attached = agentIn(saved);
+      let me = saved.attached?.me ?? "rhizome";
       let at; // the door
       let started = 0;
       let doubt; // a moment for the name's proof to come, after an answer without it
@@ -1755,7 +1811,7 @@ function background() {
         if (asking.size) return [...asking, ...passes].forEach((tell) => tell({ error }));
         faded.push(text);
         write(FADED, faded);
-        if (!passes.size) announce(terminal, me);
+        if (!passes.size) announce(saved.attached?.terminal ?? null, me);
         for (const pass of [...passes]) pass({ id, messages: [], more: 0, ended: true });
       }
 
@@ -1779,7 +1835,7 @@ function background() {
         stop();
         line.connect();
         for (const pass of [...passes]) pass(line); // a wait carries on in the line
-        if (late) line.touch(terminal, me), line.alert(JOINED);
+        if (late) line.touch(saved.attached?.terminal ?? null, me), line.alert(JOINED);
         line.arrive();
         for (const answer of [...asking]) answer(line);
       }
@@ -1848,7 +1904,7 @@ function background() {
         has: () => false,
         fades: () => saved.at + WEEK,
         expire: () => end("nobody answered within a week", `join ${id} ended after a week: no member of the line was online while this computer was. Or the link was wrong, or everyone had left the line or let it fade. Ask for a new link`),
-        touch: (agent, how) => ([terminal, me] = [agent, how]),
+        touch: (agent, how) => ((me = how), follow(saved, agent, how) && write(path, saved)),
         // The same join, and its week starts again. While the command that began it is still
         // to be answered, its name and what it came to say stay. Another name is another's
         // keys, so the name also stays while a member may be letting these keys in, or both
@@ -1890,7 +1946,7 @@ function background() {
         attend: ({ gone }) =>
           new Promise((resolve) => {
             const answer = (result) => (clearTimeout(timer), events.off("alone", waits), asking.delete(answer), resolve(result));
-            const waits = () => asking.has(answer) && answer({ waiting: id, asked: saved.name, reached: at.up(), told: Boolean(terminal), said: isText(saved.say), from: saved.from?.name });
+            const waits = () => asking.has(answer) && answer({ waiting: id, asked: saved.name, reached: at.up(), told: Boolean(saved.attached), said: isText(saved.say), from: saved.from?.name });
             const timer = setTimeout(waits, 15_000);
             events.on("alone", waits);
             gone.then(waits);
@@ -1901,7 +1957,7 @@ function background() {
           new Promise((resolve) => {
             const end = Date.now() + seconds * 1000;
             const pass = (result) => passes.delete(pass) && (clearTimeout(timer), resolve(result.wait ? result.wait({ seconds: Math.max(0, (end - Date.now()) / 1000) }, client) : result));
-            const timer = setTimeout(() => pass({ id, messages: [], more: 0, told: Boolean(terminal) }), seconds * 1000);
+            const timer = setTimeout(() => pass({ id, messages: [], more: 0, told: Boolean(saved.attached) }), seconds * 1000);
             client.gone.then(() => pass({}));
             passes.add(pass);
           }),
@@ -1967,8 +2023,7 @@ function background() {
       const answered = (code) => [...lines.values(), ...knocks.values()].some((it) => it.code === code && it.answers === name);
       const fit = (it) => /^[a-z0-9]{5}$/.test(it?.id) && isKey(it.key) && isKey(it.root) && isName(it.name) && isText(it.text) && !answered(codeFor(it));
       const before = read(path);
-      const following = isText(before?.attached?.terminal) && isText(before.attached.me) ? { terminal: before.attached.terminal, me: before.attached.me } : undefined;
-      const saved = { notified: Number.isFinite(before?.notified) ? Math.min(before.notified, Date.now()) : Boolean(before?.notified), reminded: Number.isFinite(before?.reminded) ? before.reminded : undefined, attached: following, requests: (Array.isArray(before?.requests) ? before.requests : []).filter(fit).map((it) => ({ ...it, until: Math.min(Number(it.until) || 0, Date.now() + WEEK) })) };
+      const saved = { notified: Number.isFinite(before?.notified) ? Math.min(before.notified, Date.now()) : Boolean(before?.notified), reminded: Number.isFinite(before?.reminded) ? before.reminded : undefined, attached: agentIn(before), requests: (Array.isArray(before?.requests) ? before.requests : []).filter(fit).map((it) => ({ ...it, until: Math.min(Number(it.until) || 0, Date.now() + WEEK) })) };
       let closed = false;
       const events = new EventEmitter().setMaxListeners(0);
       let waits = 0; // the agents that wait for someone to ask, and haven't read what came of it
@@ -2196,6 +2251,7 @@ function background() {
         // A join that was under way under another name keeps it.
         const unnamed = request.name && line.asked && line.asked !== request.name ? line.asked : undefined;
         if (line.error || line.already || line.waiting) return { ...line, ...not, unnamed };
+        if (cmd !== "invite") line.expect(client); // what waited for whoever joins is read next
         line.touch(agent, me);
         if (cmd !== "invite") await line.arrive();
         const said = cmd === "invite" && isText(request.say) ? await line.send(EVERYONE, request.say) : {};
@@ -2220,6 +2276,7 @@ function background() {
       if (line.joining && cmd !== "wait" && cmd !== "leave") return { error: `you're not on this line yet: the join ${line.id} still waits for a member to be online` };
       if (cmd === "invite" && line.asking()) return { error: `nobody else gets onto line ${line.id} before ${line.asking()} has answered what you asked` };
       if (cmd === "invite") return { ...line.about(), code: line.code, again: true };
+      if (cmd === "send" && request.wait) line.expect(client);
       if (cmd === "send") return line.send(request.to, request.text);
       if (cmd === "wait") return line.wait(request, client);
       if (cmd === "summary") return line.summarize(request.text);
@@ -2877,7 +2934,7 @@ async function sendCommand(args) {
   }
   const seconds = limit(options.timeout);
   const line = lineOf(options.line);
-  const result = (await daemon({ cmd: "send", line, to, text })) ?? fail(`Unsure: rhizome stopped before it answered. It may be saved and on its way: check with ${ME} ls before you send it again`, 2);
+  const result = (await daemon({ cmd: "send", line, to, text, wait: options.wait })) ?? fail(`Unsure: rhizome stopped before it answered. It may be saved and on its way: check with ${ME} ls before you send it again`, 2);
   if (result.error) fail(`Not sent: ${result.error}`);
   if (result.reached.length) console.log(`reached ${listed(result.reached)}`);
   if (result.dropped) fail(`Not sent: ${result.dropped}`);
