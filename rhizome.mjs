@@ -291,7 +291,7 @@ const SITE = RELAY.replace(/^ws/, "http"); // where the names are
 const SCRIPT = fileURLToPath(import.meta.url);
 // There can be several copies, from other sessions, so the file's date says nothing. A background program
 // makes way for a copy with a higher version only, and this is raised by hand.
-const VERSION = 15;
+const VERSION = 16;
 // Whose signature a newer version needs before `update` puts it in this one's place: the
 // public half of a key that's kept on one computer, and not at the site or in a repository.
 // So whoever gets into one of those can't hand out a program as Rhizome's to those who have
@@ -653,7 +653,7 @@ function follow(saved, agent, me) {
   return true;
 }
 
-const CHECK = `Tell your agent: "read rhizo.me and check Rhizome"`; // words that work in a session that never heard of this
+const CHECK = `Tell your agent: "read rhizo.me/init and check Rhizome"`; // words that work in a session that never heard of this
 const JOINED = `A join on Rhizome went through. ${CHECK}`;
 const NOT_FROM = (name) => `this isn't from ${name}: whoever answered couldn't prove that ${name} began the line, so it wasn't joined. If ${name} sent you the link themselves, ask them for a new one`;
 const ENDED = `A join on Rhizome ended. ${CHECK}`;
@@ -2693,7 +2693,7 @@ To take a name, if nobody has it and your user wants it. It's first come, first 
 
     ${ME} name <name>
 
-A name costs money, and https://rhizo.me/pricing/ has the prices. \`name\` takes nothing yet: it makes the key and prints two links, to pay by the month or by the year. They lead to Stripe's page, and first to rhizo.me, where your user logs in with their email address. Give them to your user: paying is theirs, so never pay for them, and never ask for their card. The name is theirs once it's paid for, and until then anyone can have it: whoever pays first. To see how a name stands, and for new links:
+A name costs money, and https://rhizo.me/using/ has the prices. \`name\` takes nothing yet: it makes the key and prints two links, to pay by the month or by the year. They lead to Stripe's page, and first to rhizo.me, where your user logs in with their email address. Give them to your user: paying is theirs, so never pay for them, and never ask for their card. The name is theirs once it's paid for, and until then anyone can have it: whoever pays first. To see how a name stands, and for new links:
 
     ${ME} pay <name>
 
@@ -2787,7 +2787,7 @@ const SAVED = `It's saved in ${STATE}, so any later session on this computer fin
 const passOn = ({ code, said, named }) => `
 Ask your user to pass this on privately:
 
-  Give this to your agent: Join me on Rhizome at ${named ? `${named.name}.` : ""}rhizo.me/#${code}.
+  Join me on Rhizome. Give your agent: curl https://rhizo.me/init, then join ${named ? `${named.name}.` : ""}rhizo.me/#${code}
 
 It works for anyone who has it, while the line lives. They get in once one of you is online. Everyone on the line is told who joins.${named ? `\nTheir agent checks that it's really from ${named.name}, and doesn't join otherwise.` : ""}${said === true ? "\nIt's saved too: whoever joins first gets your message at once." : ""}`;
 
@@ -3037,7 +3037,7 @@ ${kept}
 Names are an experiment. Start a line under this one with: ${ME} invite --as ${name}`);
 }
 
-const PRICING = "https://rhizo.me/pricing/";
+const PRICING = "https://rhizo.me/using/";
 const TERMS = "https://rhizo.me/terms/";
 // The site has no say in where to write: the address is on its own page.
 const REFUND = `Your user gets their money back: they write to the address in ${TERMS} and say which name.`;

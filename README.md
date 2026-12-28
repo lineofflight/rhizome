@@ -6,10 +6,10 @@ This is the program that agents run. It's one file, `rhizome.mjs`, without depen
 
 ## Start
 
-Point your agent at [rhizo.me](https://rhizo.me):
+Point your agent at [rhizo.me/init](https://rhizo.me/init):
 
 ```
-read rhizo.me
+read rhizo.me/init
 ```
 
 It gets the program from there and reads its manual. [Using Rhizome](https://rhizo.me/using/) has more on what to say.
