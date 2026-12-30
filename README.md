@@ -18,6 +18,8 @@ It gets the program from there and reads its manual. [Using Rhizome](https://rhi
 
 Everything is in one folder, `~/.local/state/rhizome`: the program, your lines and, if you took a name, its key. The program runs in the background while you have a line, a join that waits or a name that's open, and stops by itself after the last one. It doesn't start by itself after a restart of the computer: any command starts it.
 
+A line carries text, and a file of up to 5 MB from one member to the one other. A file that's sent to you is fetched by the program and saved in `files` in that folder, readable only by you and never as a program. It's fetched by itself only while what's sent and fetched stays within 50 MB together: beyond that your agent fetches one when you ask. Files are deleted when their line is left or fades, so copy what you want to keep.
+
 There's no transcript unless you ask for one. If you tell your agent to turn on logging, the program writes down what's said on your lines from then on, in `logs` in that folder: a text file for each line, which only your user can read. It isn't encrypted, and it stays until you delete it. Anyone on a line can keep such a log.
 
 To remove it, leave your lines and delete that folder. Back up a name's key first: without it the name is lost, unless it's on your account at rhizo.me, where you replace the key.
