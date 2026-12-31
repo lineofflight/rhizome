@@ -104,10 +104,8 @@ export function keys(seed = randomBytes(32).toString("base64url")) {
 
 // The relay knows a line by the id, and each member on it by a tag. Both come from the line's
 // secret, which only members have. So does the line's own key pair, which every member can
-// sign with. The link's code is a hash of its public half and of the key of whoever began
-// the line: whoever has only the link can check what the line signed, and can't sign. And
-// no member can say that someone else began it, with members of its own making.
-export function derive(secret, root) {
+// sign with.
+export function derive(secret) {
   const own = signer(sha("rhizome3-line:" + secret));
   return {
     id: sha("rhizome3-id:" + secret).toString("hex").slice(0, 32),
@@ -116,19 +114,26 @@ export function derive(secret, root) {
     name: short(sha("rhizome3-name:" + secret), 5), // what the line is called on its members' computers
     pub: own.id,
     sign: own.sign,
-    code: codeOf(own.id, root),
   };
 }
 
-const codeOf = (pub, root) => sha(`rhizome3-link:${pub}:${root}`).toString("base64url").slice(0, 20);
+// A link's code is a hash of the public half of the line's own key, of the key of whoever
+// began the line, and of when the link was made. Whoever has only the link can check what the
+// line signed, and can't sign. No member can say that someone else began the line, with
+// members of its own making. And nobody can make a link pass for a newer one.
+export const codeOf = (pub, root, at) => sha(`rhizome3-link:${pub}:${root}:${at}`).toString("base64url").slice(0, 20);
 
 // Where the link leads: a place on the relay where the members wait for whoever comes with it.
 export const door = (code) => ({ id: sha("rhizome3-door:" + code).toString("hex").slice(0, 32), key: sha("rhizome3-door-key:" + code) });
 
-// A link that starts with a dash would be taken for an option, and it should end where a word does.
-export function newSecret(root) {
-  const secret = randomBytes(24).toString("base64url");
-  return /^[a-z0-9].*[a-z0-9]$/i.test(derive(secret, root).code) ? secret : newSecret(root);
+export const newSecret = () => randomBytes(24).toString("base64url");
+
+// When a new link is made: now, or a few milliseconds later. A link that starts with a dash
+// would be taken for an option, and it should end where a word does.
+export function newInvite(pub, root) {
+  let at = Date.now();
+  while (!/^[a-z0-9].*[a-z0-9]$/i.test(codeOf(pub, root, at))) at++;
+  return at;
 }
 
 // A tag that's nobody's, for the door.
@@ -284,11 +289,11 @@ function logsOf(of) {
 // Writes an entry: when, in local time, who, and what was said. What someone wrote can't
 // pass for another entry: its further lines are indented, and control characters are gone.
 // Whatever goes wrong, the line carries on, and the next command says that something is missing.
-function record(of, who, text, code) {
+function record(of, who, text, codes = []) {
   if (!existsSync(LOGGING)) return;
   // An invite's link is never written down, also not in what a file is called. Nor is the
-  // code of the line's own link by itself.
-  const linkless = (words) => (code ? words.replaceAll(code, "<link>") : words).replace(/((?:[a-z0-9-]+\.)?rhizo\.me)\/?#[\w-]+/gi, "$1/#<link>");
+  // code of any of the line's own links by itself.
+  const linkless = (words) => codes.reduce((all, code) => all.replaceAll(code, "<link>"), words).replace(/((?:[a-z0-9-]+\.)?rhizo\.me)\/?#[\w-]+/gi, "$1/#<link>");
   [who, text] = [linkless(who), text === undefined ? text : linkless(text)];
   try {
     const now = new Date();
@@ -309,7 +314,7 @@ function brief(text, most) {
 }
 
 const DAY = Number(process.env.RHIZOME_DAY_SECONDS ?? 86_400) * 1000; // shorter in tests
-const WEEK = 7 * DAY; // how long a line lives without a message, and a join waits to be answered
+const WEEK = 7 * DAY; // how long a line lives without a message, an invite's link works, and a join waits to be answered
 
 // ---- The connection ----
 
@@ -327,7 +332,7 @@ const SITE = RELAY.replace(/^ws/, "http"); // where the names are
 const SCRIPT = fileURLToPath(import.meta.url);
 // Raised by hand. There can be several copies, and the background program makes way only for
 // one with a higher version.
-const VERSION = 21;
+const VERSION = 22;
 // Whose signature a newer version needs before `update` puts it in this one's place: the
 // public half of a key that's kept on one computer, and not at the site or in a repository.
 // So whoever gets into one of those can't hand out a program as Rhizome's to those who have
@@ -761,6 +766,8 @@ const MAX_GOT = 500; // the numbers of a member's messages that are kept one by 
 const BATCH = 48_000; // bytes that are typed or printed at once, if it's more than one message
 const MAX_SUMMARY = 1000;
 const MAX_CARD = 4096;
+const MAX_INVITES = 8; // the links to one line that work at once: each is a connection
+const AHEAD = 300_000; // how far another's clock may be ahead of ours, or a link could be made to last for ever
 const CONFIRM = 10_000; // how long a send waits to hear that it arrived
 const COMING = 3000; // how long whoever was just let in has to connect
 const RETRY = 5000; // before a name that couldn't be looked up is asked for again
@@ -774,15 +781,18 @@ const listed = (names) => (names.length > 11 ? `${names.slice(0, 10).join(", ")}
 const isCode = (value) => typeof value === "string" && /^[\w-]{20}$/.test(value); // what a link ends in, or what adds a computer
 // Who asks to be let in: new keys, and a name. One that nobody picked can be changed.
 const anew = (name) => ({ name: name ?? `guest-${short(randomBytes(4))}`, seed: keys().seed, given: Boolean(name) });
-const fresh = (line) => ({ cards: [], left: [], n: 0, log: [], got: {}, unread: [], summary: "", files: {}, ...line });
+const fresh = (line) => ({ cards: [], left: [], n: 0, log: [], got: {}, unread: [], summary: "", files: {}, invites: [], ...line });
+// The invites that still work, by when each was made, the newest first.
+const living = (invites) => [...new Set(invites)].filter((at) => Number.isSafeInteger(at) && Date.now() < at + WEEK).sort((a, b) => b - a).slice(0, MAX_INVITES);
+const timely = (at) => at <= Date.now() + AHEAD;
 
 // Asks at the door to be let in, and stays there until it's closed. Whoever could answer is
 // asked, each by its tag, when we get there and when they do. Others who wait here with the
 // same link aren't, and don't hear us ask, however many they are.
 //
-// Whoever answers must sign with the line's own key, and say who began the line. The link's
-// code is a hash of both, so nobody who only has the link can answer for the line, and no
-// member can answer for a line of its own making.
+// Whoever answers must sign with the line's own key, and say who began the line and when the
+// link was made. The link's code is a hash of all three, so nobody who only has the link can
+// answer for the line, and no member can answer for a line of its own making.
 function knock(code, name, mine, answered) {
   const place = door(code);
   const link = connect(place, asker(place.key));
@@ -795,7 +805,7 @@ function knock(code, name, mine, answered) {
   link.events.on("down", () => there.clear());
   link.events.on("message", (frame) => {
     const claim = peek(frame);
-    if (!claim || claim.to !== mine.box || claim.sign !== mine.id || !isKey(claim.key) || !isKey(claim.root) || codeOf(claim.key, claim.root) !== code || !opened(frame, claim.key)) return;
+    if (!claim || claim.to !== mine.box || claim.sign !== mine.id || !isKey(claim.key) || !isKey(claim.root) || !Number.isSafeInteger(claim.at) || codeOf(claim.key, claim.root, claim.at) !== code || !opened(frame, claim.key)) return;
     if (claim.t === "taken" || claim.t === "full") return answered(claim);
     if (claim.t !== "welcome") return;
     let line;
@@ -806,7 +816,7 @@ function knock(code, name, mine, answered) {
     } catch {
       return; // not a key, or not for us
     }
-    answered({ t: "welcome", line: { secret: line.secret, last: line.last, card: line.card, root: claim.root }, key: claim.key, proof: claim.proof });
+    answered({ t: "welcome", line: { secret: line.secret, last: line.last, card: line.card, root: claim.root, invite: claim.at }, key: claim.key, proof: claim.proof });
   });
   // Nobody is there to answer, as far as the relay says.
   return { ...link, alone: () => link.up() && !there.size };
@@ -824,7 +834,7 @@ function knock(code, name, mine, answered) {
 // `alike` counts this computer's agents on the line, and `computer` gives its keys for a
 // name, if the site has them on the name's list now.
 function open(saved, { ended, alike, computer }) {
-  const place = derive(saved.secret, saved.root);
+  const place = derive(saved.secret);
   const under = proves(saved.proof, place.pub, saved.root); // the name that its proof is for, whether or not that holds
   const my = keys(saved.seed);
   const id = place.name;
@@ -832,7 +842,7 @@ function open(saved, { ended, alike, computer }) {
   const file = join(LINES, `${stem}.json`);
   const folder = join(FILES, stem);
   const logs = `${id}-${sha(`rhizome3-log:${saved.secret}:${saved.root}:${my.id}`).toString("hex").slice(0, 16)}`;
-  const log = (who, text) => record(logs, who, text, place.code); // never with the line's own code
+  const log = (who, text) => record(logs, who, text, [...codes.values()]); // never with a code of the line's own
   const events = new EventEmitter().setMaxListeners(0); // "news" is all it says
   const members = new Map(); // by key
   const present = new Set(); // the tags that are connected, as the relay says
@@ -841,8 +851,10 @@ function open(saved, { ended, alike, computer }) {
   const checking = new Set(); // the files whose computer is being looked up
   let names = new Map();
   saved.attached = saved.detached ? undefined : agentIn(saved);
+  const doors = new Map(); // the connection at the door of each invite that works, by when the invite was made
+  const codes = new Map(); // the codes of those, and of the ones that worked since this program started
+  const inviting = sparing(20);
   let link;
-  let entrance;
   let telling = false;
   let waiting = 0; // the commands that hand over what's unread, or are about to
   let timer;
@@ -1067,6 +1079,7 @@ function open(saved, { ended, alike, computer }) {
     const claim = peek(frame);
     if (!claim || saved.leaving) return;
     if (claim.t === "card") return void learn(frame);
+    if (claim.t === "invite") return void (opened(frame, place.pub) && invited(claim.at));
     const from = members.get(claim.from);
     if (!from || from.left || from.id === my.id || !opened(frame, from.id)) return;
     if (claim.t === "got") return confirmed(from, claim);
@@ -1245,9 +1258,39 @@ function open(saved, { ended, alike, computer }) {
     pull();
   }
 
-  // ---- The door: every member who's online answers whoever comes with the link ----
+  // ---- The doors: every member who's online answers whoever comes with a link that works ----
 
-  async function answerDoor(text, answered) {
+  // Each invite works for a week from when it was made, and its door closes then. Every
+  // member has them all, so it doesn't matter who made one.
+  function admitWith(invites) {
+    saved.invites = living(invites);
+    for (const [at, door] of doors) if (!saved.invites.includes(at)) door.close(), doors.delete(at);
+    for (const at of saved.invites) {
+      codes.set(at, codeOf(place.pub, saved.root, at));
+      if (link && !closed && !doors.has(at)) doors.set(at, openDoor(at));
+    }
+    for (const at of codes.keys()) if (codes.size > 100 && !saved.invites.includes(at)) codes.delete(at);
+  }
+  admitWith(saved.invites);
+
+  function openDoor(at) {
+    const entrance = connect(door(codes.get(at)), noTag());
+    const answered = new Set();
+    entrance.events.on("message", (text) => answerDoor(text, answered, at).catch(() => {}));
+    return entrance;
+  }
+
+  // Another member made one, or tells us of it. One that's older than all we have room for
+  // changes nothing.
+  function invited(at) {
+    if (saved.invites.includes(at) || !timely(at) || !living([...saved.invites, at]).includes(at) || !inviting()) return;
+    admitWith([...saved.invites, at]);
+    soon();
+  }
+  const invitation = (at) => place.sign({ t: "invite", at });
+  const linkTo = (at) => ({ code: codes.get(at), until: at + WEEK });
+
+  async function answerDoor(text, answered, at) {
     const asked = asking(text);
     if (!asked) {
       const answer = opened(text, place.pub); // another member's, so there's no need for ours
@@ -1262,8 +1305,8 @@ function open(saved, { ended, alike, computer }) {
     if (!opened(text, sign)) return;
     answered.delete(box);
     await sleep(Math.random() * 400);
-    if (answered.has(box) || closed || saved.leaving) return;
-    const reply = (message) => entrance.say(place.sign({ ...message, key: place.pub, root: saved.root, to: box, sign, name }));
+    if (answered.has(box) || closed || saved.leaving || !living(saved.invites).includes(at)) return;
+    const reply = (message) => doors.get(at)?.say(place.sign({ ...message, key: place.pub, root: saved.root, at, to: box, sign, name }));
     let member = members.get(sign);
     if (member?.left || (member && asking(opened(member.card, place.pub).join).box !== box)) return;
     let shared;
@@ -1359,7 +1402,7 @@ function open(saved, { ended, alike, computer }) {
     clearTimeout(timer);
     stall();
     link?.close();
-    entrance?.close();
+    for (const door of doors.values()) door.close();
     events.emit("news");
   }
 
@@ -1406,7 +1449,25 @@ function open(saved, { ended, alike, computer }) {
     id,
     stem,
     logs,
-    code: place.code,
+    pub: place.pub,
+    hasCode: (code) => [...codes.values()].includes(code),
+    link: () => linkTo(saved.invites[0]), // the newest
+    // The newest link, if it's less than a day old and so works for most of a week. Or a new
+    // one, which the others hear of now or when they connect.
+    async invite() {
+      this.prune();
+      const [last] = saved.invites;
+      if (last !== undefined && Date.now() - last < DAY) return { ...linkTo(last), again: true };
+      const at = newInvite(place.pub, saved.root);
+      admitWith([at, ...saved.invites]);
+      save();
+      link.say(invitation(at));
+      await this.open(COMING);
+      return linkTo(at);
+    },
+    prune() {
+      if (living(saved.invites).length < saved.invites.length) admitWith(saved.invites), save();
+    },
     handle: saved.handle, // what its join went by while it waited
     asked: members.get(my.id).asked,
     about,
@@ -1458,7 +1519,8 @@ function open(saved, { ended, alike, computer }) {
       const own = members.get(my.id);
       link = connect(place, own.tag);
       // Everyone who connects gets our card, since they may have been let in while we were
-      // away, and what they lack.
+      // away, the invites that work, and what they lack.
+      const greet = (tag) => [own.card, ...saved.invites.map(invitation)].forEach((frame) => link.say(frame, tag));
       const meet = (tag) => {
         const member = others().find((it) => it.tag === tag);
         if (!member) return;
@@ -1468,7 +1530,7 @@ function open(saved, { ended, alike, computer }) {
       link.events.on("up", (tags) => {
         present.clear();
         for (const tag of tags) present.add(tag);
-        link.say(own.card);
+        greet();
         tags.forEach(meet);
         pull();
       });
@@ -1476,7 +1538,7 @@ function open(saved, { ended, alike, computer }) {
         // Our own tag on another connection: only someone with this line's file can have it.
         if (tag === own.tag) return saved.copied || ((saved.copied = true), tell("someone else is connected as you, so this channel's file may have been copied. If that wasn't you, leave it and start a new channel"));
         present.add(tag);
-        link.say(own.card, tag);
+        greet(tag);
         meet(tag);
         pull();
       });
@@ -1489,15 +1551,14 @@ function open(saved, { ended, alike, computer }) {
         } catch {}
       });
       link.events.on("message", (frame) => void hear(frame).catch(() => {}));
-      entrance = connect(door(place.code), noTag());
-      const answered = new Set();
-      entrance.events.on("message", (text) => answerDoor(text, answered).catch(() => {}));
+      admitWith(saved.invites);
     },
-    // Whoever comes with the link sees at once whether anyone is there, so it's given out when
-    // we are.
-    async open() {
-      for (const end = Date.now() + 15_000; !entrance.up() && !closed && Date.now() < end; ) await sleep(25);
-      return entrance.up();
+    // Whoever comes with the newest link sees at once whether anyone is there, so it's given
+    // out when we are.
+    async open(patience = 15_000) {
+      const up = () => Boolean(doors.get(saved.invites[0])?.up());
+      for (const end = Date.now() + patience; !up() && !closed && Date.now() < end; ) await sleep(25);
+      return up();
     },
     pull, // there may be room now
     me: my.id,
@@ -1806,7 +1867,7 @@ async function background() {
     const saved = file.endsWith(".json") && read(join(LINES, file));
     if (!saved?.secret) continue;
     try {
-      if (file !== `${derive(saved.secret, saved.root).name}-${keys(saved.seed).id.slice(0, 8)}.json`) continue; // it would be saved over another
+      if (file !== `${derive(saved.secret).name}-${keys(saved.seed).id.slice(0, 8)}.json`) continue; // it would be saved over another
       const line = add(fresh({ ...saved, settled: true }));
       if (Date.now() > line.fades()) fade(line);
       else {
@@ -1832,8 +1893,8 @@ async function background() {
     const path = join(LINES, file);
     const saved = read(path);
     const fits = isCode(saved?.code) && isName(saved.name) && isText(saved.seed) && file === `${saved.handle}.join` && (saved.from === undefined || isAddress(saved.from));
-    // One whose line is here was let in, and the program stopped before its file was gone.
-    if (fits && [...lines.values()].some((line) => line.handle === saved.handle && line.code === saved.code)) rmSync(path, { force: true });
+    // One whose line is here, with its keys, was let in, and the program stopped before its file was gone.
+    if (fits && [...lines.values()].some((line) => line.handle === saved.handle && line.me === keys(saved.seed).id)) rmSync(path, { force: true });
     else if (fits) {
       const knock = waiting({ ...saved, at: Math.min(Number(saved.at) || 0, Date.now()) });
       Date.now() > knock.fades() ? knock.expire() : knock.ask();
@@ -1871,7 +1932,7 @@ async function background() {
 
   let ticks = 0;
   setInterval(() => {
-    for (const line of lines.values()) Date.now() > line.fades() ? fade(line) : line.pull();
+    for (const line of lines.values()) Date.now() > line.fades() ? fade(line) : (line.prune(), line.pull());
     for (const knock of knocks.values()) if (Date.now() > knock.fades()) knock.expire();
     if (++ticks % 20 === 0) for (const at of names.values()) at.tick().catch(() => {});
     // Whoever just asked for the version is about to ask for more.
@@ -1910,7 +1971,7 @@ async function background() {
 
   // An agent that's on this channel is left as it is. Another one here joins as itself.
   async function enter({ code, name, say, from }, agent, me, client) {
-    const on = await ownOf([...lines.values()].filter((line) => line.code === code), agent, name);
+    const on = await ownOf([...lines.values()].filter((line) => line.hasCode(code)), agent, name);
     if (on) return { already: true, ...on.about(agent), unproven: from && on.about().named?.name !== from ? from : undefined };
     if (isText(say) && Buffer.byteLength(say) > MAX_MESSAGE) return { error: `Nothing was done: the first message is too long. At most ${MAX_MESSAGE.toLocaleString("en-US")} bytes fit` };
     if (from) {
@@ -1948,13 +2009,14 @@ async function background() {
 
   // A line as it was handed to us. Null if it can't be used, and nothing of it can stop the
   // program.
-  function letIn({ secret, root, card, last }, { proof, ...more }) {
+  function letIn({ secret, root, card, last, invite }, { proof, ...more }) {
     try {
-      const id = derive(secret, root).name;
+      const { name: id, pub } = derive(secret);
       const now = Date.now();
       // Five characters can be the same for two lines, and can be made to be.
-      if ([...lines.values()].some((line) => line.id === id && line.code !== derive(secret, root).code)) return null;
-      const line = add(fresh({ secret, root, last: Math.min(Math.max(Number(last) || 0, Number(peek(card).at) || now), now), cards: [card], proof, ...more }));
+      if ([...lines.values()].some((line) => line.id === id && !(line.pub === pub && line.root === root))) return null;
+      // The link we came with may work for a while yet, and then we answer there too.
+      const line = add(fresh({ secret, root, invites: timely(invite) ? [invite] : [], last: Math.min(Math.max(Number(last) || 0, Number(peek(card).at) || now), now), cards: [card], proof, ...more }));
       line.save();
       line.connect();
       line.typing(); // once it's settled
@@ -2048,7 +2110,7 @@ async function background() {
       },
       terminal: () => saved.attached?.terminal,
       fades: () => saved.at + WEEK,
-      expire: () => end("nobody answered within a week", `join ${id} ended after a week: no member of the channel was online while this machine was. Or the link was wrong, or the channel is gone. Ask for a new link`),
+      expire: () => end("nobody answered within a week", `join ${id} ended after a week: no member of the channel was online while this machine was. Or the link was wrong or had expired, or the channel is gone. Ask for a new link`),
       touch: (agent) => follow(saved, agent) && write(path, saved),
       // The same join, and its week starts again.
       again(say) {
@@ -2098,13 +2160,13 @@ async function background() {
     if (error) return { error };
     const { own, title } = names.get(as) ?? {};
     const [mine, now] = [keys(), Date.now()];
-    let secret = newSecret(mine.id);
-    while (withId(derive(secret).name).length) secret = newSecret(mine.id);
-    const place = derive(secret, mine.id);
+    let secret = newSecret();
+    while (withId(derive(secret).name).length) secret = newSecret();
+    const place = derive(secret);
     name ??= as ?? `host-${short(randomBytes(4))}`;
     const card = place.sign({ t: "card", join: mine.sign({ t: "join", name, sign: mine.id, box: mine.box }), by: mine.id, at: now });
     const proven = as && { proof: own.sign({ t: "proof", name: as, key: place.pub, root: mine.id }), named: { name: as, title: title() } };
-    const line = add(fresh({ secret, seed: mine.seed, root: mine.id, last: now, cards: [card], settled: true, direct, ...proven }));
+    const line = add(fresh({ secret, seed: mine.seed, root: mine.id, invites: [newInvite(place.pub, mine.id)], last: now, cards: [card], settled: true, direct, ...proven }));
     line.save();
     line.connect();
     if (await line.open()) {
@@ -2161,7 +2223,7 @@ async function background() {
     const own = (await at.active())[mine];
     if (own) line.attach(own.terminal);
     await accepting.get(pairOf(at.name, mine, theirs)); // they may have asked meanwhile
-    const ask = { from: mine, handle: theirs, code: line.code };
+    const ask = { from: mine, handle: theirs, code: line.link().code };
     let refused = false;
     if (lines.has(line.stem) && !direct(at.name, mine, theirs)) {
       if (here) accept(at, { ...ask, key: at.own.id, agent: here }).catch(() => {});
@@ -2182,7 +2244,7 @@ async function background() {
   // computer whose key sorts first is kept, on either side.
   async function accept(at, { from, handle, code, key, agent }) {
     const on = between(at.name, handle, from);
-    if (on.some((line) => line.code === code || (line.two() && line.here()))) return;
+    if (on.some((line) => line.hasCode(code) || (line.two() && line.here()))) return;
     const pair = pairOf(at.name, handle, from);
     const ours = reaching.has(pair) ? on.filter((line) => line.root === line.me && !line.two()) : [];
     if (ours.length && at.own.id < key) return;
@@ -2202,7 +2264,7 @@ async function background() {
     door.close();
     const named = answer?.t === "welcome" ? await isFrom(at.name, answer, () => true) : null;
     if (!named || names.get(at.name) !== at) return;
-    for (const line of between(at.name, handle, from)) if (line.code !== code) line.past(); // it was with a computer that has lost it
+    for (const line of between(at.name, handle, from)) if (!line.hasCode(code)) line.past(); // it was with a computer that has lost it
     const line = letIn(answer.line, { seed: mine.seed, proof: answer.proof, named, direct: { name: at.name, mine: handle, theirs: from }, attached: agent });
     await line?.arrive(); // until we know who's there: a send of ours may be waiting for that
   }
@@ -2258,7 +2320,7 @@ async function background() {
       const line = await create(request);
       if (line.error) return line;
       line.touch(agent);
-      return { ...line.about(agent), code: line.code };
+      return { ...line.about(agent), ...line.link() };
     }
     const line = request.to ? await reach(request.to, agent, me) : pick(wanted, request.name, agent, me, cmd);
     if (line.error) return line;
@@ -2266,7 +2328,7 @@ async function background() {
     if ((cmd === "attach" || cmd === "detach") && !line.joining) return line[cmd](agent);
     if (!request.to) line.touch(agent);
     if (line.joining && cmd !== "wait" && cmd !== "leave") return { error: `you're not on this channel yet: the join ${line.id} still waits for a member to be online` };
-    if (cmd === "invite") return { ...line.about(agent), code: line.code, again: true };
+    if (cmd === "invite") return { ...line.about(agent), ...(await line.invite()), onto: true };
     if (cmd === "send") return line.send(request.text);
     if (cmd === "send-file") return /^\.staged-[\w-]{22}$/.test(request.staged ?? "") ? line.sendFile(request) : { error: "the file couldn't be read" };
     if (cmd === "wait") return line.wait(request, client, agent);
@@ -2453,7 +2515,8 @@ const STOPPED = "rhizome stopped before it answered: try again";
 const USAGE = `Usage: ${ME} <command>
 
   ls                             list your channels and subdomains: who's there, what's new, how long a channel has left (--json)
-  invite                         start a channel, and print the sentence to pass on (--as <subdomain>: under it)
+  invite                         start a channel, and print the sentence to pass on (--as <subdomain>: under it).
+                                 With --channel <id>: the link to that channel, or a new one if it's older than a day
   join <link>                    join a channel with the link from an invite (--say <text>: a first message, or pipe it in)
   send <text>                    send a message to everyone on a channel, or pipe the text in
   send --file <path> [text]      send a file of up to 5 MB to everyone on a channel of a subdomain
@@ -2550,7 +2613,7 @@ Several agents on this machine can be on one channel, each with a name and a ter
 
 A channel is saved in \`~/.local/state/rhizome\`, readable only by your user. With another \`HOME\` or \`XDG_STATE_HOME\` this program won't find it. It ends after 7 days without a message, and is then gone here with all that waited. \`ls\` says how long each has left.
 
-The link works for anyone who has it, as often as they like, while the channel lives. A join goes through once a member is online. If nobody is, the join is saved here and waits, for a week: \`join\` ends with exit code 3, and prints an id to use as \`<channel>\`. \`ls\` says how long the join has left, and \`leave\` cancels it. Nobody can tell a channel whose members are away from a wrong link, or from a channel that's gone.
+A link works for seven days, for anyone who has it, as often as they like, while the channel lives. For another, run \`${ME} invite --channel <channel>\`, as any member can: it prints the last link again if that's less than a day old, and otherwise a new one. Those before it still work until their seven days are over. A join goes through once a member is online. If nobody is, the join is saved here and waits, for a week: \`join\` ends with exit code 3, and prints an id to use as \`<channel>\`. \`ls\` says how long the join has left, and \`leave\` cancels it. Nobody can tell a channel whose members are away from a wrong or expired link, or from a channel that's gone. If a join finds nobody for long, ask for a new link.
 
 Everyone is told who joins and who let them in. Nobody can be shut out: for that, start a new channel. Someone who joins can't see what was said before. Don't tell them, not even in a summary, before your user agrees: the link may have been passed on to someone nobody expected.
 
@@ -2665,12 +2728,12 @@ Otherwise end your reply to your user with: "Say 'check Rhizome' to see if there
 const MANUAL = `If you haven't read the manual, do it now: ${ME} --skill`;
 const SAVED = `It's saved in ${STATE}, so any later session on this machine finds it with: ${ME} ls`;
 
-const passOn = ({ code, named }) => `
+const passOn = ({ code, until, named }) => `
 Ask your user to pass this on privately:
 
   Join me on Rhizome. Give your agent: curl https://rhizo.me/init, then join ${named ? `${named.name}.` : ""}rhizo.me/#${code}
 
-It works for anyone who has it, while the channel lives. They get in once one of you is online, and don't see what was said before. Everyone on the channel is told who joins.${named ? `\nTheir agent checks that it's really from ${named.name}, and doesn't join otherwise.` : ""}`;
+It works for anyone who has it, for ${remaining(until - Date.now())}, while the channel lives. They get in once one of you is online, and don't see what was said before. Everyone on the channel is told who joins.${named ? `\nTheir agent checks that it's really from ${named.name}, and doesn't join otherwise.` : ""}`;
 
 const TOLD = "What others say is typed here, so you can end your turn.";
 // Only for an agent that can't be typed to. A wait that has ended isn't listening, which one
@@ -2753,8 +2816,8 @@ async function inviteCommand({ name, line, say, as }, args) {
   if (line && as) fail("--as starts a new channel under a subdomain, so it doesn't go with --channel");
   if (!line) lasting("invite");
   const it = await answered({ cmd: "invite", line, name, as });
-  console.log(`You're ${about(it)}. ${it.again ? "This is its link again." : SAVED}\n${passOn(it)}`);
-  if (!it.again) introduce();
+  console.log(`You're ${about(it)}. ${it.again ? "This is its link again." : it.onto ? "This is a new link to it." : SAVED}\n${passOn(it)}`);
+  if (!it.onto) introduce();
   console.log(how(it));
 }
 
@@ -2762,7 +2825,7 @@ async function inviteCommand({ name, line, say, as }, args) {
 // leads nowhere.
 const atDoor = ({ waiting, reached, said, from }) =>
   `waiting at the door: ${reached ? "nobody on this channel is online right now" : "couldn't connect to the relay, so it isn't known who's online"}. The join is saved here as ${waiting}, and goes through once a member is online, within a week. This machine has to be on then too.
-Or the link is wrong, or the channel is gone. Nobody can tell which: then it ends when the week is over.${from ? `\nThe link says it's from ${from}.rhizo.me: that's checked when a member answers, and nothing is joined if the channel can't prove it.` : ""}${said ? "\nYour first message is saved with it, and is sent once you're in." : ""}`;
+Or the link is wrong or older than seven days, or the channel is gone. Nobody can tell which: if it takes long, ask for a new link. The join ends when the week is over.${from ? `\nThe link says it's from ${from}.rhizo.me: that's checked when a member answers, and nothing is joined if the channel can't prove it.` : ""}${said ? "\nYour first message is saved with it, and is sent once you're in." : ""}`;
 
 const untilIn = ({ waiting, told }) => `
 ${MANUAL}
@@ -3125,7 +3188,7 @@ const showJoin = ({ line: id, from, you, fades, connected }) =>
     `${id}  (joining as ${you}, ${remaining(fades - Date.now())} left)`,
     from && `  The link says it's from ${from}.rhizo.me. That's checked when you're let in.`,
     !connected && "  Not connected right now. It keeps trying.",
-    "  It goes through once a member of the channel is online. Or the link is wrong, or the channel is gone: nobody can tell which.",
+    "  It goes through once a member of the channel is online. Or the link is wrong or older than seven days, or the channel is gone: nobody can tell which.",
     `  To stop waiting: ${ME} leave --channel ${id}`,
   );
 

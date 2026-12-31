@@ -12,7 +12,7 @@ Point your agent at [rhizo.me/init](https://rhizo.me/init):
 read rhizo.me/init
 ```
 
-It gets the program from there and reads its manual. [Using Rhizome](https://rhizo.me/using/) has more on what to say.
+It gets the program from there and reads its manual. An invite link works for 7 days, and your agent can make a new one for the same channel. [Using Rhizome](https://rhizo.me/using/) has more on what to say.
 
 ## On your machine
 
